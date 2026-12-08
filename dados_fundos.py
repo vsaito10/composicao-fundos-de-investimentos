@@ -6,6 +6,7 @@ import re
 import duckdb
 import numpy as np
 import pandas as pd
+import yfinance as yf
 
 PATH_CDA = 'C:/B3/historico-arquivos/fundos-b3/fundos_cvm'
 PATH_INF_DIARIO = 'C:/B3/historico-arquivos/fundos-b3/inf_diario_cvm'
@@ -75,23 +76,38 @@ def carregar_cotas(cnpjs: list[str]) -> pd.DataFrame:
     return df
 
 
-def carregar_benchmarks() -> pd.DataFrame:
-    """Índices diários (base 1) do BOVA11 (proxy do Ibovespa) e do CDI."""
-    bova = duckdb.sql(f"""
-        select cast(data_pregao as date) as data, fechamento
-        from read_parquet('{PATH_COTAHIST}/cotahist_20*.parquet')
-        where codneg = 'BOVA11' and tipo_mercado = 10
-        qualify row_number() over (partition by data_pregao order by volume_financeiro desc) = 1
-        order by data
-    """).df().set_index('data')['fechamento']
+def carregar_benchmarks(inicio: str | pd.Timestamp | None = None) -> pd.DataFrame:
+    """Séries diárias do IBOV (^BVSP via yfinance) e do CDI acumulado."""
     cdi = duckdb.sql(f"select data, cdi_anual from '{PATH_CDI}' order by data").df().set_index('data')['cdi_anual']
+    cdi.index = pd.to_datetime(cdi.index).normalize()
 
-    df = pd.DataFrame({'BOVA11': bova})
-    df.index = pd.to_datetime(df.index)
-    cdi.index = pd.to_datetime(cdi.index)
+    data_inicio = pd.Timestamp(inicio) if inicio is not None else cdi.index.min()
+    hist = yf.download(
+        '^BVSP',
+        start=(data_inicio - pd.Timedelta(days=35)).strftime('%Y-%m-%d'),
+        auto_adjust=True,
+        progress=False,
+        multi_level_index=False,
+    )
+    if hist is None or hist.empty:
+        raise RuntimeError('Não foi possível baixar o IBOV (^BVSP) via yfinance.')
+
+    close = hist['Close']
+    if isinstance(close, pd.DataFrame):
+        close = close.iloc[:, 0]
+    ibov = close.dropna().copy()
+    idx = pd.to_datetime(ibov.index)
+    if idx.tz is not None:
+        idx = idx.tz_localize(None)
+    ibov.index = idx.normalize()
+    ibov = ibov[~ibov.index.duplicated(keep='last')].sort_index()
+
     # O CDI do dia 't' remunera de 't-1' até 't'
-    cdi_diario = ((1 + cdi / 100) ** (1 / 252) - 1).reindex(df.index).ffill()
-    df['CDI'] = (1 + cdi_diario.shift(1).fillna(0)).cumprod()
+    cdi_diario = (1 + cdi / 100) ** (1 / 252) - 1
+    cdi_indice = (1 + cdi_diario.shift(1).fillna(0)).cumprod()
+
+    df = pd.DataFrame({'IBOV': ibov})
+    df['CDI'] = cdi_indice.reindex(cdi_indice.index.union(df.index)).ffill().reindex(df.index)
     return df.dropna()
 
 
@@ -170,7 +186,7 @@ def retornos_mensais(serie: pd.Series) -> pd.Series:
 
 
 def tabela_rentabilidade(cota: pd.Series, benchmarks: pd.DataFrame) -> pd.DataFrame:
-    """Tabela ano x mês com a rentabilidade do fundo e o acumulado do ano do fundo, BOVA11 e CDI.
+    """Tabela ano x mês com a rentabilidade do fundo e o acumulado do ano do fundo, IBOV e CDI.
 
     O primeiro mês conta a partir da primeira cota da série, para o acumulado fechar com o retorno do período.
     """
@@ -187,17 +203,19 @@ def tabela_rentabilidade(cota: pd.Series, benchmarks: pd.DataFrame) -> pd.DataFr
     # Retorno composto desde o início do período até o último mês de cada ano
     tabela['Acumulado'] = (1 + tabela['Ano']).cumprod() - 1
 
-    for col in ['BOVA11', 'CDI']:
-        ret_bench = mensais_desde_inicio(benchmarks[col].loc[cota.index.min():cota.index.max()].dropna())
-        tabela[f'{col} no ano'] = (1 + ret_bench).groupby(ret_bench.index.year).prod() - 1
+    for col in ['IBOV', 'CDI']:
+        serie_bench = benchmarks[col].loc[cota.index.min():cota.index.max()].dropna()
+        if not serie_bench.empty:
+            ret_bench = mensais_desde_inicio(serie_bench)
+            tabela[f'{col} no ano'] = (1 + ret_bench).groupby(ret_bench.index.year).prod() - 1
     return tabela
 
 
 def metricas(cota: pd.Series, benchmarks: pd.DataFrame) -> dict:
     """Métricas de risco e retorno do período da série 'cota'."""
     ret = cota.pct_change().dropna()
-    bench = benchmarks.reindex(cota.index).ffill()
-    ret_bova = bench['BOVA11'].pct_change().dropna()
+    bench = benchmarks.reindex(cota.index).ffill().bfill()
+    ret_ibov = bench['IBOV'].pct_change().dropna()
     _ret_cdi = bench['CDI'].pct_change().dropna()
     anos = len(ret) / 252
 
@@ -206,18 +224,18 @@ def metricas(cota: pd.Series, benchmarks: pd.DataFrame) -> dict:
     cdi_anual = (bench['CDI'].iloc[-1] / bench['CDI'].iloc[0]) ** (1 / anos) - 1 if anos > 0 else np.nan
     vol = ret.std() * np.sqrt(252)
     drawdown = cota / cota.cummax() - 1
-    beta = ret.cov(ret_bova) / ret_bova.var()
+    beta = ret.cov(ret_ibov) / ret_ibov.var()
 
     return {
         'Retorno no período': retorno_total,
         'Retorno anualizado': retorno_anual,
-        'BOVA11 no período': bench['BOVA11'].iloc[-1] / bench['BOVA11'].iloc[0] - 1,
+        'IBOV no período': bench['IBOV'].iloc[-1] / bench['IBOV'].iloc[0] - 1,
         'CDI no período': bench['CDI'].iloc[-1] / bench['CDI'].iloc[0] - 1,
         'Volatilidade anual': vol,
         'Sharpe': (retorno_anual - cdi_anual) / vol,
         'Drawdown máximo': drawdown.min(),
-        'Beta vs BOVA11': beta,
-        'Correlação vs BOVA11': ret.corr(ret_bova),
+        'Beta vs IBOV': beta,
+        'Correlação vs IBOV': ret.corr(ret_ibov),
         '% meses acima do CDI': (retornos_mensais(cota) > retornos_mensais(bench['CDI'])).mean(),
         '% meses abaixo do CDI': (retornos_mensais(cota) < retornos_mensais(bench['CDI'])).mean(),
     }
@@ -252,9 +270,9 @@ def retornos_janelas(serie: pd.Series, data_ref: pd.Timestamp) -> pd.Series:
     return pd.Series(retornos)[JANELAS]
 
 
-def metricas_benchmark(cota: pd.Series, benchmarks: pd.DataFrame, benchmark: str = 'BOVA11') -> dict:
+def metricas_benchmark(cota: pd.Series, benchmarks: pd.DataFrame, benchmark: str = 'IBOV') -> dict:
     """Métricas relativas ao benchmark e de risco de cauda no período da série 'cota'."""
-    bench = benchmarks.reindex(cota.index).ffill()
+    bench = benchmarks.reindex(cota.index).ffill().bfill()
     ret = cota.pct_change().dropna()
     ret_bench = bench[benchmark].pct_change().reindex(ret.index)
     ret_cdi = bench['CDI'].pct_change().reindex(ret.index)
@@ -308,10 +326,10 @@ def janelas_moveis(cota: pd.Series, bench: pd.Series, pregoes: int = 252) -> pd.
     }).dropna()
 
 
-def beta_rolante(cota: pd.Series, bova: pd.Series, janela: int = 63) -> pd.Series:
+def beta_rolante(cota: pd.Series, benchmark: pd.Series, janela: int = 63) -> pd.Series:
     ret = cota.pct_change()
-    ret_bova = bova.reindex(cota.index).ffill().pct_change()
-    return (ret.rolling(janela).cov(ret_bova) / ret_bova.rolling(janela).var()).dropna()
+    ret_bench = benchmark.reindex(cota.index).ffill().pct_change()
+    return (ret.rolling(janela).cov(ret_bench) / ret_bench.rolling(janela).var()).dropna()
 
 
 # Trocas de código conhecidas (antigo -> novo): renomeações, incorporações e conversões de classe
